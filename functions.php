@@ -1,5 +1,17 @@
 <?php
 
+/**
+ * @file
+ * Shared helpers for the release notes scripts.
+ */
+
+const CACHE_FILE = __DIR__ . '/cache.json';
+
+// Where a project's issues live. Projects that moved their issue queue to
+// GitLab use work items; the rest still use the drupal.org issue queue.
+const ISSUE_SOURCE_GITLAB = 'gitlab';
+const ISSUE_SOURCE_DRUPALORG = 'drupalorg';
+
 $category_mapping = [
   'category:bug' => '1',
   'category:task' => '2',
@@ -15,12 +27,82 @@ function normalize_project_path(string $project): string {
   return 'project/' . $project;
 }
 
+function project_machine_name(string $project_path): string {
+  return basename($project_path);
+}
+
+/**
+ * Detects whether a project's issues live on GitLab or on drupal.org.
+ *
+ * Decided per project, not per issue: issues migrated to GitLab still answer
+ * on the drupal.org API, but their credits are keyed on the work item URL.
+ *
+ * @return string|null
+ *   ISSUE_SOURCE_GITLAB, ISSUE_SOURCE_DRUPALORG, or NULL if the check failed.
+ */
+function detect_issue_source(string $encoded_project): ?string {
+  $issues = fetch_json('https://git.drupalcode.org/api/v4/projects/' . $encoded_project . '/issues?per_page=1&state=all');
+  if (!is_array($issues)) {
+    return NULL;
+  }
+  return empty($issues) ? ISSUE_SOURCE_DRUPALORG : ISSUE_SOURCE_GITLAB;
+}
+
+/**
+ * Loads an issue from the given source.
+ *
+ * @return array|null
+ *   Keys: title, url, category, credit_source. NULL if it can't be resolved.
+ */
+function fetch_issue(string $source, string $project_path, string $issue_number, array $category_mapping): ?array {
+  if ($source === ISSUE_SOURCE_DRUPALORG) {
+    return fetch_drupalorg_issue($project_path, $issue_number);
+  }
+
+  $encoded_project = rawurlencode($project_path);
+  $work_item_url = build_work_item_url($project_path, $issue_number);
+  $work_item = fetch_work_item($encoded_project, $work_item_url, $issue_number);
+  if (($work_item['title'] ?? '') === '') {
+    return NULL;
+  }
+
+  return [
+    'title' => $work_item['title'],
+    'url' => $work_item_url,
+    'category' => category_from_labels($work_item['labels'] ?? [], $category_mapping),
+    'credit_source' => $work_item_url,
+  ];
+}
+
+function fetch_drupalorg_issue(string $project_path, string $issue_number): ?array {
+  $node = fetch_json('https://www.drupal.org/api-d7/node/' . rawurlencode($issue_number) . '.json');
+  if (!is_array($node) || ($node['type'] ?? '') !== 'project_issue') {
+    return NULL;
+  }
+
+  // Reject issues of another project, e.g. a core issue referenced from a
+  // contrib commit.
+  $machine_name = $node['field_project']['machine_name'] ?? '';
+  if ($machine_name !== project_machine_name($project_path)) {
+    echo "Issue #$issue_number belongs to project '$machine_name', not '" . project_machine_name($project_path) . "'.\n";
+    return NULL;
+  }
+
+  return [
+    'title' => $node['title'] ?? '',
+    'url' => $node['url'] ?? ('https://www.drupal.org/node/' . $issue_number),
+    // drupal.org uses the same 1-5 category ids as $category_mapping.
+    'category' => (string) ($node['field_issue_category'] ?? '1'),
+    'credit_source' => 'https://www.drupal.org/node/' . $issue_number,
+  ];
+}
+
 function build_work_item_url(string $project_path, string $issue_number): string {
   return 'https://git.drupalcode.org/' . $project_path . '/-/work_items/' . $issue_number;
 }
 
-function fetch_json(string $url, bool $use_browser_headers = TRUE): ?array {
-  $response = fetch_url($url, $use_browser_headers);
+function fetch_json(string $url): ?array {
+  $response = fetch_url($url);
   if ($response === '') {
     return NULL;
   }
@@ -38,24 +120,20 @@ function fetch_text(string $url): string {
   return fetch_url($url);
 }
 
-function fetch_url(string $url, bool $use_browser_headers = TRUE): string {
+function fetch_url(string $url): string {
   $ch = curl_init($url);
   $options = [
     CURLOPT_RETURNTRANSFER => TRUE,
     CURLOPT_FOLLOWLOCATION => TRUE,
     CURLOPT_CONNECTTIMEOUT => 30,
     CURLOPT_TIMEOUT => 120,
+    // An honest user agent. git.drupalcode.org answers HTTP 406 to a spoofed
+    // browser user agent sent from a non-browser client.
+    CURLOPT_USERAGENT => 'ai-release-notes (+https://github.com/ivanboring/ai-release-notes)',
+    CURLOPT_HTTPHEADER => [
+      'Accept: application/json, text/html;q=0.9, */*;q=0.8',
+    ],
   ];
-
-  if ($use_browser_headers) {
-    $options += [
-      CURLOPT_USERAGENT => 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36',
-      CURLOPT_HTTPHEADER => [
-        'Accept: application/json, text/html;q=0.9, */*;q=0.8',
-        'Accept-Language: en-US,en;q=0.9',
-      ],
-    ];
-  }
 
   curl_setopt_array($ch, $options);
 
@@ -105,21 +183,11 @@ function find_issue_number_from_commit_details(string $encoded_project, array $c
           }
         }
       }
-
-      $issue_number = extract_issue_number(json_encode($commit_details));
-      if ($issue_number) {
-        return $issue_number;
-      }
     }
   }
 
-  if (!empty($commit['web_url'])) {
-    $issue_number = extract_issue_number(fetch_text($commit['web_url']));
-    if ($issue_number) {
-      return $issue_number;
-    }
-  }
-
+  // Don't scan the commit's HTML page or raw JSON for "#123": that matches
+  // CSS colours such as #009966 and yields fake issues.
   if (!empty($commit['id'])) {
     $issue_number = find_issue_number_from_mr($encoded_project, $commit['id']);
     if ($issue_number) {
@@ -171,16 +239,15 @@ function fetch_work_item(string $encoded_project, string $work_item_url, string 
   }
 
   $work_item_page = fetch_text($work_item_url);
-  $title = extract_html_title($work_item_page);
 
-  // Reject titles that are Cloudflare or auth error pages, not real issues.
-  $error_titles = ['Client Challenge', 'Just a moment...', 'Access denied', 'Attention Required', '403 Forbidden', '404 Not Found'];
-  if (in_array($title, $error_titles, TRUE)) {
+  // A real work item page is titled "<title> (#<number>) · Issues · ...".
+  // Anything else is an error, challenge or listing page, not this issue.
+  if (!preg_match('/<title[^>]*>[^<]*\(#' . preg_quote($issue_number, '/') . '\)/i', $work_item_page)) {
     return ['title' => '', 'labels' => []];
   }
 
   return [
-    'title' => $title,
+    'title' => extract_html_title($work_item_page),
     'labels' => extract_category_labels_from_text($work_item_page),
   ];
 }
@@ -257,18 +324,18 @@ function category_from_labels(array $labels, array $category_mapping): string {
   return $category_mapping['category:bug'];
 }
 
-function add_credits_for_issue(string $issue_number, string $work_item_url, array &$contributors, array &$organizations): void {
+function add_credits_for_issue(string $issue_number, string $credit_source_url, array &$contributors, array &$organizations): void {
   $round = [];
   $org_issue = [];
   $users = [];
   $actual_orgs = [];
 
   $query = http_build_query([
-    'filter[field_source_link.uri]' => $work_item_url,
+    'filter[field_source_link.uri]' => $credit_source_url,
     'include' => 'field_contributors,field_contributors.field_contributor_user,field_contributors.field_contributor_organisation,field_contributors.field_contributor_customer',
   ], '', '&', PHP_QUERY_RFC3986);
   $credit_url = "https://www.drupal.org/jsonapi/node/contribution_record?" . $query;
-  $credit_response = fetch_json($credit_url, FALSE);
+  $credit_response = fetch_json($credit_url);
   if (!isset($credit_response['included'])) {
     echo "No credit records found for issue #$issue_number.\n";
     return;
@@ -359,8 +426,25 @@ function relationship_ids(array $included, string $relationship): array {
   return $ids;
 }
 
+/**
+ * Reads cache.json.
+ *
+ * @return array|null
+ *   Keys: issues, contributors, organizations. NULL if missing or invalid.
+ */
+function read_cache(): ?array {
+  if (!file_exists(CACHE_FILE)) {
+    return NULL;
+  }
+  $cache = json_decode(file_get_contents(CACHE_FILE), TRUE);
+  if (!is_array($cache) || !isset($cache['issues'], $cache['contributors'], $cache['organizations'])) {
+    return NULL;
+  }
+  return $cache;
+}
+
 function write_cache(array $issues, array $contributors, array $organizations): void {
-  file_put_contents('cache.json', json_encode([
+  file_put_contents(CACHE_FILE, json_encode([
     'issues' => $issues,
     'contributors' => $contributors,
     'organizations' => $organizations,

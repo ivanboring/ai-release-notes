@@ -4,7 +4,18 @@ This project generates release notes for the AI module and other modules, based 
 
 ## Installation
 1. Clone this repository.
-2. Run `composer install` to install dependencies.
+2. Make sure PHP 8 with the curl extension is installed. No other dependencies or browser are needed.
+
+Using an AI agent (Claude Code, Codex, ...)? It reads `AGENTS.md`, which covers the workflow, how long a run takes, and how to read the output.
+
+## Issue source
+
+The scripts detect where a project's issues live:
+
+- **GitLab work items**, for projects that moved their issue queue to git.drupalcode.org (e.g. `ai`). Credits are looked up by the work item URL.
+- **drupal.org issue queue**, for projects that haven't moved yet (e.g. `drupal`, `webform`). Credits are looked up by the `https://www.drupal.org/node/<number>` URL.
+
+Either way, commits are found with the GitLab compare API, and an issue only counts if it belongs to the project.
 
 ## Usage
 Example is based on the AI module. Change the project and versions for other modules.
@@ -26,18 +37,17 @@ In this example we generate notes for changes from `1.3.3` to `1.4.x`.
    For every commit, it resolves a Drupal issue number using the following fallback chain:
    1. `#1234567` in the commit title or message
    2. The full commit details fetched from the GitLab API
-   3. The commit's web page (HTML scrape)
-   4. The MR(s) associated with the commit via the GitLab API — checks which issues the MR is set to close
+   3. The MR(s) associated with the commit via the GitLab API — checks which issues the MR is set to close
 
-   It then loads the matching GitLab work item and stores the work item URL:
+   It then loads the matching issue from the project's issue source (see above) and stores its URL, for example:
    ```text
    https://git.drupalcode.org/project/ai/-/work_items/1234567
    ```
 
-2. Check the console output for any `WARNING` lines:
+2. Check the console output for any `WARNING` lines, or the `UNRESOLVED` list at the end:
    ```text
-   WARNING: No issue number found for commit: "<commit title>". If this commit belongs to a valid issue, add it manually: php add_issue.php ai <issue_number>
-   WARNING: Could not resolve a valid title for issue #3575845 (the issue may not exist in this project or the page returned an error). If this is a valid issue, add it manually: php add_issue.php ai 3575845
+   WARNING: No issue number found for commit 3b7ee869 https://git.drupalcode.org/project/ai/-/commit/3b7ee869...: "<commit title>". If this commit belongs to a valid issue, add it manually: php add_issue.php ai <issue_number>
+   WARNING: Could not resolve a valid title for issue #3575845 (commit 1bb60211 https://git.drupalcode.org/...). The issue may not exist in this project or the page returned an error. If this is a valid issue, add it manually: php add_issue.php ai 3575845
    ```
    These mean the script could not automatically link a commit to an issue — either no `#number` was found, or the work item lookup failed (e.g. a Cloudflare challenge page was returned instead of the real issue). Find the correct issue number from the GitLab MR or commit page and run the exact command shown in the warning:
    ```bash

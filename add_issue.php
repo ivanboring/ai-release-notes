@@ -1,7 +1,6 @@
 <?php
 
-include('vendor/autoload.php');
-include('functions.php');
+require_once __DIR__ . '/functions.php';
 
 /**
  * Manually add a missed issue to cache.json, including credits.
@@ -11,22 +10,17 @@ include('functions.php');
  */
 
 $project = $argv[1] ?? '';
-$issue_number = $argv[2] ?? '';
+$issue_number = ltrim($argv[2] ?? '', '#');
 
 if (!$project || !$issue_number) {
-  echo "Usage: php add_issue.php [project] [issue_number]\n";
-  echo "Example: php add_issue.php ai 3578472\n";
+  fwrite(STDERR, "Usage: php add_issue.php [project] [issue_number]\n");
+  fwrite(STDERR, "Example: php add_issue.php ai 3578472\n");
   exit(1);
 }
 
-if (!file_exists('cache.json')) {
-  echo "cache.json not found. Run get_release_notes.php first.\n";
-  exit(1);
-}
-
-$cache = json_decode(file_get_contents('cache.json'), TRUE);
-if (!is_array($cache) || !isset($cache['issues'], $cache['contributors'], $cache['organizations'])) {
-  echo "cache.json is invalid or incomplete.\n";
+$cache = read_cache();
+if ($cache === NULL) {
+  fwrite(STDERR, "ERROR: " . CACHE_FILE . " is missing or invalid. Run get_release_notes.php first.\n");
   exit(1);
 }
 
@@ -41,32 +35,31 @@ if (in_array($issue_number, $existing)) {
 }
 
 $project_path = normalize_project_path($project);
-$encoded_project = rawurlencode($project_path);
-$work_item_url = build_work_item_url($project_path, $issue_number);
-
-echo "Fetching issue #$issue_number...\n";
-$work_item = fetch_work_item($encoded_project, $work_item_url, $issue_number);
-$title = $work_item['title'] ?? '';
-
-if ($title === '') {
-  echo "Could not find a title for issue #$issue_number. Check the issue number and project.\n";
+$source = detect_issue_source(rawurlencode($project_path));
+if ($source === NULL) {
+  fwrite(STDERR, "ERROR: Could not check where the issues of $project_path live. Check the project name and your network.\n");
   exit(1);
 }
 
-$labels = $work_item['labels'] ?? [];
-$category = category_from_labels($labels, $category_mapping);
+echo "Fetching issue #$issue_number from $source...\n";
+$issue = fetch_issue($source, $project_path, $issue_number, $category_mapping);
+
+if ($issue === NULL || $issue['title'] === '') {
+  fwrite(STDERR, "ERROR: Could not find a title for issue #$issue_number. Check the issue number and project.\n");
+  exit(1);
+}
 
 $issues[] = [
   'issue_number' => $issue_number,
-  'title' => $title,
-  'url' => $work_item_url,
-  'category' => $category,
+  'title' => $issue['title'],
+  'url' => $issue['url'],
+  'category' => $issue['category'],
 ];
 
-echo "Added issue #$issue_number: $title\n";
+echo "Added issue #$issue_number: {$issue['title']}\n";
 echo "Fetching credits...\n";
 
-add_credits_for_issue($issue_number, $work_item_url, $contributors, $organizations);
+add_credits_for_issue($issue_number, $issue['credit_source'], $contributors, $organizations);
 write_cache($issues, $contributors, $organizations);
 
 echo "cache.json updated. Total issues: " . count($issues) . "\n";
