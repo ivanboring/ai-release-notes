@@ -128,7 +128,9 @@ function fetch_url(string $url, bool $use_browser_headers = TRUE): string {
 
   if ($use_browser_headers) {
     $options += [
-      CURLOPT_USERAGENT => 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36',
+      // Do not spoof a browser UA: git.drupalcode.org answers HTTP 406 to
+      // requests that claim to be Chrome but lack a real browser fingerprint.
+      CURLOPT_USERAGENT => 'releasenotes-script/1.0 (+php-curl)',
       CURLOPT_HTTPHEADER => [
         'Accept: application/json, text/html;q=0.9, */*;q=0.8',
         'Accept-Language: en-US,en;q=0.9',
